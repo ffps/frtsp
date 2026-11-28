@@ -374,45 +374,81 @@ public class CameraRuntime {
         processWallPrevious = wallTime;
     }
 
-    // Includes this app process and its direct FFmpeg children. /proc is available
-    // on the supported Android versions and avoids newer Process APIs.
+    // Includes this app process and only the FFmpeg processes whose PIDs were
+    // captured when they started. The regular sampler never scans all of /proc.
     private long readFfmpegGroupCpuTime() {
         long cpuTime = android.os.Process.getElapsedCpuTime();
-        File proc = new File("/proc");
-        File[] entries = proc.listFiles();
-        if (entries == null) return cpuTime;
-        int ownPid = android.os.Process.myPid();
-        for (File entry : entries) {
-            if (!entry.isDirectory()) continue;
-            String name = entry.getName();
-            if (name.length() == 0) continue;
-            boolean numeric = true;
-            for (int i = 0; i < name.length(); i++) {
-                if (name.charAt(i) < '0' || name.charAt(i) > '9') {
-                    numeric = false;
-                    break;
-                }
-            }
-            if (!numeric) continue;
-            BufferedReader reader = null;
-            try {
-                reader = new BufferedReader(new FileReader(new File(entry, "stat")));
-                String line = reader.readLine();
-                if (line == null) continue;
-                int end = line.lastIndexOf(')');
-                if (end < 0 || end + 2 >= line.length()) continue;
-                String[] fields = line.substring(end + 2).trim().split("\\s+");
-                // Fields after comm: state, ppid, ... utime, stime.
-                if (fields.length <= 12 || Integer.parseInt(fields[1]) != ownPid) continue;
-                long ticks = Long.parseLong(fields[11]) + Long.parseLong(fields[12]);
-                // Android's Linux ABI uses 100 clock ticks per second.
-                cpuTime += ticks * 10L;
-            } catch (Exception ignored) {
-            } finally {
-                if (reader != null) try { reader.close(); } catch (Exception ignored) { }
-            }
+        for (CameraWorker worker : workers.values()) {
+            int pid = worker.ffmpegPid;
+            if (pid > 0) cpuTime += readProcessCpuTime(pid);
         }
         return cpuTime;
+    }
+
+    private long readProcessCpuTime(int pid) {
+        BufferedReader reader = null;
+        try {
+            reader = new BufferedReader(new FileReader("/proc/" + pid + "/stat"));
+            String line = reader.readLine();
+            if (line == null) return 0;
+            int end = line.lastIndexOf(')');
+            if (end < 0 || end + 2 >= line.length()) return 0;
+            String[] fields = line.substring(end + 2).trim().split("\\s+");
+            // Fields after comm: state, ppid, ... utime, stime.
+            if (fields.length <= 12) return 0;
+            long ticks = Long.parseLong(fields[11]) + Long.parseLong(fields[12]);
+            // Android's Linux ABI uses 100 clock ticks per second.
+            return ticks * 10L;
+        } catch (Exception ignored) {
+            return 0;
+        } finally {
+            if (reader != null) try { reader.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    // Called only once after starting FFmpeg, not by the periodic CPU sampler.
+    private int findFfmpegPid() {
+        int ownPid = android.os.Process.myPid();
+        for (int attempt = 0; attempt < 20; attempt++) {
+            File[] entries = new File("/proc").listFiles();
+            if (entries != null) {
+                for (File entry : entries) {
+                    String name = entry.getName();
+                    if (!entry.isDirectory() || name.length() == 0) continue;
+                    boolean numeric = true;
+                    for (int i = 0; i < name.length(); i++) {
+                        if (name.charAt(i) < '0' || name.charAt(i) > '9') {
+                            numeric = false;
+                            break;
+                        }
+                    }
+                    if (!numeric) continue;
+                    BufferedReader reader = null;
+                    try {
+                        reader = new BufferedReader(new FileReader(new File(entry, "stat")));
+                        String line = reader.readLine();
+                        if (line == null) continue;
+                        int end = line.lastIndexOf(')');
+                        if (end < 0 || end + 2 >= line.length()) continue;
+                        String[] fields = line.substring(end + 2).trim().split("\\s+");
+                        if (fields.length <= 1 || Integer.parseInt(fields[1]) != ownPid) continue;
+                        reader.close();
+                        reader = null;
+                        reader = new BufferedReader(new FileReader(new File(entry, "cmdline")));
+                        String command = reader.readLine();
+                        if (command != null && command.contains(ffmpeg.getAbsolutePath())) {
+                            return Integer.parseInt(name);
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (reader != null) try { reader.close(); } catch (Exception ignored) { }
+                    }
+                }
+            }
+            try { Thread.sleep(50L); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); return -1; }
+        }
+        return -1;
     }
 
     private void startCpuSampler() {
@@ -588,6 +624,7 @@ public class CameraRuntime {
         private volatile String state="starting";
         private volatile String lastError="";
         private volatile java.lang.Process process;
+        private volatile int ffmpegPid = -1;
         private volatile boolean wanted=true;
         private volatile boolean restartRequested;
         private volatile byte[] latestFrame;
@@ -654,6 +691,7 @@ public class CameraRuntime {
                     java.lang.ProcessBuilder builder=new java.lang.ProcessBuilder(command);
                     builder.redirectErrorStream(false);
                     process=builder.start();
+                    ffmpegPid=findFfmpegPid();
                     final java.lang.Process current=process;
                     Thread errors=new Thread(() -> readErrors(current),"fRTSP-err-"+name);
                     errors.setDaemon(true); errors.start();
@@ -696,6 +734,7 @@ public class CameraRuntime {
                     addLog("ERROR",name+": "+lastError);
                 } finally {
                     java.lang.Process p=process; process=null;
+                    ffmpegPid=-1;
                     if(p!=null) p.destroy();
                 }
                 if(wanted && running) {
